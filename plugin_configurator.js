@@ -19,10 +19,17 @@
  *      plugin's enabled/disabled status, reading and writing js/plugins.js
  *      directly (no RPG Maker editor required).
  *
+ * Bundled mod-loader games (no js/plugins.js; everything concatenated into
+ * js/game.js and loaded through mods/_loader/core.js, e.g. Fallen Sword
+ * Princess Celicia) are supported too: the tool manages a dedicated
+ * mods/local-plugins/ mod folder and its mod.json (the loader's native plugin
+ * list) instead of js/plugins.js.
+ *
  * Usage:
  *   node plugin_configurator.js [gameRoot] [globPluginsDir] [specificPluginsDir] [port]
  *
- *   gameRoot            Path to the game's root folder (contains js/plugins.js).
+ *   gameRoot            Path to the game's root folder (contains js/plugins.js,
+ *                        or js/game.js + mods/_loader/core.js for bundled games).
  *                        Defaults to the user's Downloads folder.
  *   globPluginsDir       Folder of plugins shared across every game.
  *                        Defaults to a saved profile's value if gameRoot
@@ -185,12 +192,48 @@ const state = {
       path.join(__dirname, 'game-plugins', path.basename(initialGameRoot))
   ),
 };
-recomputeDerivedPaths();
+
+// ---------------------------------------------------------------------------
+// Game layout: stock js/plugins.js vs bundled mod-loader games
+// ---------------------------------------------------------------------------
+
+const MOD_ID = 'local-plugins';
+
+// Stock MV/MZ deploys have js/plugins.js + js/plugins/. Bundled games (all of
+// rpg_core + plugins concatenated into js/game.js) have no js/plugins.js; when
+// they carry the Celicia-style mod loader (mods/_loader/core.js), plugins are
+// installed as a mod instead: mods/<id>/mod.json lists { file, enabled,
+// parameters } entries and the plugin files live in mods/<id>/js/plugins/.
+// The loader is the game's own native plugin carrier, so the configurator
+// writes there rather than editing the bundle.
+function detectGameLayout(gameRoot) {
+  if (fs.existsSync(path.join(gameRoot, 'js', 'plugins.js'))) return { mode: 'standard' };
+  const loader = path.join(gameRoot, 'mods', '_loader', 'core.js');
+  const bundle = path.join(gameRoot, 'js', 'game.js');
+  if (fs.existsSync(loader) && fs.existsSync(bundle)) {
+    return { mode: 'mod', modDir: path.join(gameRoot, 'mods', MOD_ID) };
+  }
+  return null;
+}
 
 function recomputeDerivedPaths() {
-  state.pluginsDir = path.join(state.gameRoot, 'js', 'plugins');
-  state.pluginsJsFile = path.join(state.gameRoot, 'js', 'plugins.js');
+  const layout = detectGameLayout(state.gameRoot);
+  if (layout && layout.mode === 'mod') {
+    state.layoutMode = 'mod';
+    state.modDir = layout.modDir;
+    state.pluginsDir = path.join(layout.modDir, 'js', 'plugins');
+    state.pluginsJsFile = path.join(layout.modDir, 'mod.json');
+  } else {
+    state.layoutMode = 'standard';
+    state.modDir = null;
+    state.pluginsDir = path.join(state.gameRoot, 'js', 'plugins');
+    state.pluginsJsFile = path.join(state.gameRoot, 'js', 'plugins.js');
+  }
+  state.pluginsRel = path.relative(state.gameRoot, state.pluginsDir).split(path.sep).join('/');
+  state.manifestRel = path.relative(state.gameRoot, state.pluginsJsFile).split(path.sep).join('/');
 }
+
+recomputeDerivedPaths();
 
 function fail(msg) {
   // Throws so the HTTP handler can return an error instead of killing the server.
@@ -218,11 +261,11 @@ function validatePaths(candidateGameRoot, candidateGlobPluginsDir, candidateSpec
   if (!globStat.isDirectory()) {
     return { ok: false, error: `global plugins path is not a folder: ${candidateGlobPluginsDir}` };
   }
-  const candidatePluginsJsFile = path.join(candidateGameRoot, 'js', 'plugins.js');
-  if (!fs.existsSync(candidatePluginsJsFile)) {
+  const candidateLayout = detectGameLayout(candidateGameRoot);
+  if (!candidateLayout) {
     return {
       ok: false,
-      error: `could not find js/plugins.js under game root: ${candidatePluginsJsFile} (Is "${candidateGameRoot}" the correct game root?)`,
+      error: `could not find js/plugins.js under game root: ${path.join(candidateGameRoot, 'js', 'plugins.js')} (Is "${candidateGameRoot}" the correct game root? Bundled single-file games are accepted only when they carry mods/_loader/core.js.)`,
     };
   }
   try {
@@ -328,7 +371,30 @@ function listOrphanFiles(sourceSet) {
     .map((f) => pluginNameFromFile(f));
 }
 
+function modManifestSkeleton() {
+  return {
+    id: MOD_ID,
+    name: 'Local Plugins',
+    version: '1.0.0',
+    description: 'Plugins managed by local-plugins/plugin_configurator.js',
+    // The loader auto-replaces same-named bundled plugins for files dropped in
+    // js/plugins/ when this is true. Keep it false so only the explicit
+    // `plugins` list decides what loads (and a disabled entry really stays off).
+    autoReplacePlugins: false,
+    plugins: [],
+  };
+}
+
+// The loader treats an explicit `plugins` array as the complete list of
+// plugins this mod adds/replaces, so synced-but-not-yet-saved files stay
+// inactive until saved (same semantics as stock js/plugins.js).
+function ensureModManifest() {
+  if (fs.existsSync(state.pluginsJsFile)) return;
+  writeAtomicWithBackup(state.pluginsJsFile, JSON.stringify(modManifestSkeleton(), null, 2) + '\n');
+}
+
 function syncPlugins() {
+  if (state.layoutMode === 'mod') ensureModManifest();
   if (!fs.existsSync(state.pluginsDir)) fs.mkdirSync(state.pluginsDir, { recursive: true });
   const sourceFiles = collectSourceFiles();
   const sourceSet = new Set(sourceFiles.map((e) => e.file));
@@ -438,7 +504,79 @@ function findMatchingBracket(str, openIndex) {
   return -1;
 }
 
+function modEntryToPlugin(entry) {
+  const file = typeof entry.file === 'string' ? entry.file : '';
+  return {
+    name: path.basename(file).replace(/\.js$/i, ''),
+    status: entry.enabled !== false,
+    description: '',
+    parameters:
+      entry.parameters && typeof entry.parameters === 'object' && !Array.isArray(entry.parameters)
+        ? entry.parameters
+        : {},
+  };
+}
+
+function readModManifest() {
+  if (!fs.existsSync(state.pluginsJsFile)) return modManifestSkeleton();
+  let json;
+  try {
+    json = JSON.parse(fs.readFileSync(state.pluginsJsFile, 'utf8'));
+  } catch (e) {
+    fail(`${state.manifestRel} did not parse as JSON: ${e.message}`);
+  }
+  if (!json || typeof json !== 'object' || Array.isArray(json)) {
+    fail(`${state.manifestRel} must contain a JSON object - unexpected format.`);
+  }
+  if (!Array.isArray(json.plugins)) json.plugins = [];
+  return json;
+}
+
+function writeModManifest(plugins) {
+  const manifest = readModManifest();
+  const skeleton = modManifestSkeleton();
+  for (const key of Object.keys(skeleton)) {
+    if (key !== 'plugins' && manifest[key] === undefined) manifest[key] = skeleton[key];
+  }
+  const previousByName = new Map();
+  for (const entry of manifest.plugins) {
+    if (!entry || typeof entry.file !== 'string') continue;
+    previousByName.set(path.basename(entry.file).replace(/\.js$/i, ''), entry);
+  }
+  const nextEntries = [];
+  for (const plugin of plugins) {
+    const previous = previousByName.get(plugin.name) || {};
+    const entry = {};
+    entry.file =
+      typeof previous.file === 'string' ? previous.file : `js/plugins/${plugin.name}.js`;
+    entry.enabled = !!plugin.status;
+    const parameters = {};
+    for (const [key, value] of Object.entries(plugin.parameters || {})) {
+      if (key === '__proto__' || key === 'constructor' || key === 'prototype') continue;
+      parameters[key] = value;
+    }
+    entry.parameters = parameters;
+    // Preserve loader fields we do not edit (before, after, ...).
+    for (const key of Object.keys(previous)) {
+      if (key === '__proto__' || key === 'constructor' || key === 'prototype') continue;
+      if (key === 'file' || key === 'enabled' || key === 'parameters') continue;
+      entry[key] = previous[key];
+    }
+    nextEntries.push(entry);
+  }
+  manifest.plugins = nextEntries;
+  writeAtomicWithBackup(state.pluginsJsFile, JSON.stringify(manifest, null, 2) + '\n');
+}
+
 function readPluginsJs() {
+  if (state.layoutMode === 'mod') {
+    const manifest = readModManifest();
+    return {
+      plugins: manifest.plugins
+        .filter((entry) => entry && typeof entry === 'object' && typeof entry.file === 'string')
+        .map(modEntryToPlugin),
+    };
+  }
   const raw = fs.readFileSync(state.pluginsJsFile, 'utf8');
   const varIdx = raw.indexOf('$plugins');
   if (varIdx === -1) fail(`js/plugins.js does not contain a "$plugins" declaration - unexpected format.`);
@@ -459,23 +597,22 @@ function readPluginsJs() {
   return { plugins, prefix, suffix };
 }
 
-function writePluginsJs(pluginsFileState) {
-  const body = pluginsFileState.plugins.map((p) => JSON.stringify(p)).join(',\n');
-  const content = pluginsFileState.prefix + '[\n' + body + '\n]' + pluginsFileState.suffix;
-  const tmpPath = `${state.pluginsJsFile}.tmp-${process.pid}-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`;
-  const backupPath = `${state.pluginsJsFile}.bak`;
+function writeAtomicWithBackup(targetPath, content) {
+  const tmpPath = `${targetPath}.tmp-${process.pid}-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`;
+  const backupPath = `${targetPath}.bak`;
   let mode = 0o644;
   try {
-    mode = fs.statSync(state.pluginsJsFile).mode & 0o777;
+    mode = fs.statSync(targetPath).mode & 0o777;
   } catch (e) {
     // File may not exist yet; keep the default mode.
   }
   try {
-    if (fs.existsSync(state.pluginsJsFile)) {
-      fs.copyFileSync(state.pluginsJsFile, backupPath);
+    fs.mkdirSync(path.dirname(targetPath), { recursive: true });
+    if (fs.existsSync(targetPath)) {
+      fs.copyFileSync(targetPath, backupPath);
     }
     fs.writeFileSync(tmpPath, content, { encoding: 'utf8', mode });
-    fs.renameSync(tmpPath, state.pluginsJsFile);
+    fs.renameSync(tmpPath, targetPath);
   } catch (e) {
     try {
       fs.unlinkSync(tmpPath);
@@ -484,6 +621,16 @@ function writePluginsJs(pluginsFileState) {
     }
     throw e;
   }
+}
+
+function writePluginsJs(pluginsFileState) {
+  if (state.layoutMode === 'mod') {
+    writeModManifest(pluginsFileState.plugins);
+    return;
+  }
+  const body = pluginsFileState.plugins.map((p) => JSON.stringify(p)).join(',\n');
+  const content = pluginsFileState.prefix + '[\n' + body + '\n]' + pluginsFileState.suffix;
+  writeAtomicWithBackup(state.pluginsJsFile, content);
 }
 
 // ---------------------------------------------------------------------------
@@ -731,6 +878,8 @@ function renderPage(pluginData, syncReport, configError, orphans) {
   const gameRoot = state.gameRoot;
   const globPluginsDir = state.globPluginsDir;
   const specificPluginsDir = state.specificPluginsDir;
+  const pluginsRel = state.pluginsRel;
+  const manifestRel = state.manifestRel;
   const configErrorHtml = configError
     ? `<div class="config-warning">${escapeHtml(configError)} &mdash; use "Browse&hellip;" below to fix it.</div>`
     : '';
@@ -842,7 +991,7 @@ ${configErrorHtml}
 <div id="plugins"></div>
 <div id="orphansSection" class="plugin" style="display:none;">
   <div class="plugin-head"><span class="plugin-name">Not supplied by this repo</span></div>
-  <div class="desc">Files in js/plugins that no source folder provides. Usually plugins bundled with the game &mdash; leave those. A leftover from a rename (old file still listed in plugins.js) should be removed; the button deletes the file and its plugins.js entry together, after keeping a plugins.js.bak.</div>
+  <div class="desc">Files in ${escapeHtml(pluginsRel)} that no source folder provides. Usually plugins bundled with the game &mdash; leave those. A leftover from a rename (old file still listed in ${escapeHtml(manifestRel)}) should be removed; the button deletes the file and its ${escapeHtml(manifestRel)} entry together, after keeping a ${escapeHtml(manifestRel)}.bak.</div>
   <div id="orphansList"></div>
 </div>
 <script>
@@ -851,6 +1000,8 @@ const INITIAL_SYNC = ${syncJson};
 const KNOWN_PROFILES = ${profilesJson};
 const ORPHANS = ${orphansJson};
 const CURRENT_GAME_ROOT = ${JSON.stringify(gameRoot).replace(/</g, '\\u003c')};
+const PLUGINS_REL = ${JSON.stringify(pluginsRel).replace(/</g, '\\u003c')};
+const MANIFEST_REL = ${JSON.stringify(manifestRel).replace(/</g, '\\u003c')};
 
 function el(tag, attrs, children) {
   const e = document.createElement(tag);
@@ -919,7 +1070,7 @@ function renderPlugin(plugin) {
   const nameWrap = el('div', {}, [
     el('span', { class: 'plugin-name' }, [document.createTextNode(plugin.name)]),
     el('span', { class: 'badge ' + (plugin.installed ? 'installed' : 'new') }, [
-      document.createTextNode(plugin.installed ? 'in plugins.js' : 'not yet added'),
+      document.createTextNode(plugin.installed ? 'in ' + MANIFEST_REL : 'not yet added'),
     ]),
     el('span', { class: 'badge ' + sourceBadge.cls }, [document.createTextNode(sourceBadge.text)]),
   ]);
@@ -1003,7 +1154,7 @@ function renderOrphans() {
     label.style.flex = '1';
     const btn = el('button', { class: 'secondary' }, [document.createTextNode('Remove file + entry')]);
     btn.addEventListener('click', async () => {
-      if (!confirm('Remove js/plugins/' + name + '.js and its plugins.js entry?')) return;
+      if (!confirm('Remove ' + PLUGINS_REL + '/' + name + '.js and its ' + MANIFEST_REL + ' entry?')) return;
       const resp = await fetch('/remove-orphan', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -1266,7 +1417,7 @@ const server = http.createServer(async (req, res) => {
         return;
       }
       if (!fs.existsSync(path.join(state.pluginsDir, fileName))) {
-        sendJson(res, 404, { ok: false, error: `no such file: js/plugins/${fileName}` });
+        sendJson(res, 404, { ok: false, error: `no such file: ${state.pluginsRel}/${fileName}` });
         return;
       }
       const removed = removePluginArtifacts(name);
@@ -1417,7 +1568,8 @@ function startServer(triedFallback) {
     console.log(`Game root:          ${state.gameRoot}`);
     console.log(`Global plugins:     ${state.globPluginsDir}`);
     console.log(`Game-specific:      ${state.specificPluginsDir}`);
-    console.log(`plugins.js:         ${state.pluginsJsFile}`);
+    console.log(`Layout:             ${state.layoutMode === 'mod' ? 'bundled (mods/_loader + ' + MOD_ID + ' mod)' : 'standard'}`);
+    console.log(`plugin manifest:    ${state.pluginsJsFile}`);
     const openCmd =
       process.platform === 'win32'
         ? `start "" "${url}"`

@@ -19,6 +19,29 @@ Plugins that skip newer tags (like MZ's `@text`) or use engine-specific
 `@type` values still work — unrecognized types just fall back to a plain text
 field in the GUI.
 
+## Bundled mod-loader games
+
+Some MV games ship no `js/plugins.js`: rpg_core and every plugin are
+concatenated into a single `js/game.js`, loaded through a mod loader
+(`mods/_loader/core.js`, e.g. *Fallen Sword Princess Celicia*). Pointing the
+configurator at such a game root is detected automatically. Instead of
+`js/plugins.js`, the tool manages a dedicated mod folder,
+`mods/local-plugins/`:
+
+- `mods/local-plugins/js/plugins/<Name>.js` — synced plugin files (same as
+  `js/plugins/` in a stock game).
+- `mods/local-plugins/mod.json` — the loader's native plugin list. Saving a
+  plugin writes `{ file, enabled, parameters }` there (plus the `.bak` and
+  loader-only fields like `before`/`after` are preserved). Only plugins saved
+  in the GUI are active; synced files alone stay off. `autoReplacePlugins` is
+  written as `false` so a disabled entry for a same-named bundled plugin is
+  never auto-replaced.
+- The game's own mods (`en-translation`, `mods/mods.json`) are left untouched;
+  the loader picks `mods/local-plugins/` up without a `mods.json` entry.
+
+Stale cleanup, orphan removal, and profile handling work the same as in the
+stock layout.
+
 ## Usage
 
 Double-click `run_plugin_configurator.bat` (Windows) or `run_plugin_configurator.sh` (macOS/Linux) — both live next to the script and launch it with the defaults below, no terminal needed. On macOS/Linux you may need to right-click → Open, or run `chmod +x run_plugin_configurator.sh` once first, if it won't run by double-click alone.
@@ -31,7 +54,7 @@ node plugin_configurator.js [gameRoot] [globPluginsDir] [specificPluginsDir] [po
 
 | Argument | Description | Default |
 |---|---|---|
-| `gameRoot` | Path to the game's root folder (contains `js/plugins.js`) | Your Downloads folder |
+| `gameRoot` | Path to the game's root folder (contains `js/plugins.js`, or `js/game.js` + `mods/_loader/core.js` for bundled mod-loader games) | Your Downloads folder |
 | `globPluginsDir` | Folder of plugins shared across every game | A saved profile's value for this `gameRoot`, else a `global-plugins` folder next to this script |
 | `specificPluginsDir` | Folder of plugins meant only for this game | A saved profile's value for this `gameRoot`, else `game-plugins/<game folder name>` next to this script (created automatically if missing) |
 | `port` | Local server port | `8420`, or an auto-picked free port if `8420` is busy |
@@ -52,6 +75,7 @@ If you were using an older version of this tool with one shared `local-plugins` 
 
 ## Changelog
 
+- **Bundled mod-loader games (2027-01-01)**: a game root without `js/plugins.js` is now accepted when it carries `js/game.js` + `mods/_loader/core.js` (Celicia-style single-file bundle). The configurator manages a dedicated `mods/local-plugins/` mod (`mod.json` with explicit `{ file, enabled, parameters }` entries and `autoReplacePlugins: false`; files under its `js/plugins/`) using the loader's native plugin mechanism, leaving `mods/mods.json` and other mods untouched. Tests: `tests/configurator_mod_layout.test.js`.
 - **Debug menus tolerate event-dependent values (2026-12-30)**: `VarDebugMenu.js` and `SwiDebugMenu.js` no longer crash when a plugin like `SelfVariable.js` makes a variable or switch readable only while its owning event runs (self/common variables, ex-self/common switches — reading or writing one outside an event throws). Both menus route every read through a guarded helper: unreadable entries display "–" (a real `0`/`OFF` still shows the value), search ignores unreadable values, and enforcement skips them without writing. `Any+Input` variable locks and switch locks still apply the moment the value is readable; plain variables and switches behave exactly as before. Also removes a latent crash: rules on event-dependent values fired from `Scene_Map`/`Scene_Battle.start`. Tests: `tests/var_debug_menu.test.js`, `tests/swi_debug_menu.test.js` (`node --test tests/`), using a VM harness that reproduces the out-of-context throw.
 - **Stale plugin cleanup (2026-12-30)**: the sync now records which files it copied into a game (a per-game manifest in `profiles.json`). On a later sync, a previously-synced plugin that is no longer in the source folders — renamed or removed upstream — is removed automatically: file and `js/plugins.js` entry together, so the game never boots with a dangling entry. `renamed-plugins.json` maps old plugin names to their current ones, so a leftover under an old name (e.g. `CoordDisplay_MV` after the MV+MZ merge) is provably this repo's stale copy and is cleaned up automatically as soon as the replacement is among the source folders. For everything else that can't be proven stale, the new **"Not supplied by this repo"** section lists every `js/plugins` file that no source folder provides (bundled plugins and unknown leftovers) with an explicit "Remove file + entry" button; that list is never cleaned automatically.
 - **Repo renamed (2026-12-30)**: this repo moved from the old `MVplugins` name to `local-plugins` (the GitHub repo was renamed too — old URLs redirect), and the sibling MZ plugin repo was merged in and retired. `profiles.json` entries were rewritten to the new location.
